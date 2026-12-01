@@ -10,8 +10,14 @@ mobil och dator visar samma timmar, med en lokal kopia i webbläsaren så att ap
 
 ## Funktioner
 
-- **Registrera** – välj kund, projekt och dag, tryck 8 h (eller stega med ±0,5), spara.
-  Veckovy med totalsumma och belopp.
+- **Registrera (veckoregistrering)** – månadskalender där varje dag färgas efter status
+  (grön = rapporterad i Kleer, gul = registrerad men ej rapporterad, röd = arbetsdag utan tid),
+  veckosummering (registrerad tid, enligt schema, debiterbar tid, debiteringsgrad, belopp) och
+  ett veckogrid med en rad per kund/projekt där timmarna skrivs direkt i cellerna. ✎ öppnar
+  *Registrera tid* med datum, kund, projekt, timmar, valfri uträkning från klockslag och rast,
+  samt kommentar. *+ Ny rad* och *Rader från förra veckan* lägger till tomma rader. Svenska
+  helgdagar räknas bort från schemat (8 h/arbetsdag, `SCHEDULE_HOURS` i `app.js`). Kunder med
+  timpris 0 räknas som ej debiterbara.
 - **Rapportera** – orapporterade dagar grupperade per vecka (och per månad vid månadsbryt),
   knapp till my.kleer.se, "Markera veckan som rapporterad".
 - **Översikt** – timmar och belopp per månad och år, per kund och projekt, bock för
