@@ -13,7 +13,7 @@
      1. Konfiguration & hjälpfunktioner (datum, format)
      2. Lokal cache, outbox och Supabase-synk
      3. State, härledda beräkningar & mutationer
-     4. Vyer (Registrera, Rapportera, Översikt, Inställningar)
+     4. Vyer (Registrera/veckoregistrering, Rapportera, Översikt, Inställningar)
      5. Banner, toast, navigation, uppstart
 ================================================================== */
 
@@ -381,6 +381,7 @@ function render() {
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
   renderBanner();
   const v = $('#view');
+  v.classList.remove('wide');
   ({ today: renderToday, report: renderReport, months: renderMonths, settings: renderSettings })[ui.tab](v);
   updateSyncPill();
 }
@@ -391,108 +392,363 @@ const projectSelectHtml = (id, clientId, selected) => {
   return `<select id="${id}"><option value="">Inget projekt</option>${ps.map((p) => `<option value="${p.id}" ${p.id === selected ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>`;
 };
 
-/* --- Registrera --- */
+/* --- Registrera: veckoregistrering ---
+   Månadskalender med status per dag, veckosummering, veckogrid (en rad per
+   kund/projekt) och en dialog för att registrera tid. Bygger helt på den
+   befintliga datamodellen – inga nya fält eller tabeller. */
+const SCHEDULE_HOURS = 8;   // normal arbetsdag, används för "Enligt schema" och debiteringsgrad
+const DAYS_GRID = ['Må', 'Ti', 'On', 'To', 'Fr', 'Lö', 'Sö'];
+
+/** Påskdagen (gregoriansk, anonym algoritm). */
+function easterSunday(y) {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4;
+  const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31), day = ((h + l - 7 * m + 114) % 31) + 1;
+  return new Date(y, month - 1, day);
+}
+const holidayCache = new Map();
+/** Svenska helgdagar + de dagar som i praktiken är lediga (midsommar-, jul- och nyårsafton). */
+function holidays(y) {
+  if (holidayCache.has(y)) return holidayCache.get(y);
+  const es = easterSunday(y);
+  let midsummer = new Date(y, 5, 19); while (midsummer.getDay() !== 5) midsummer = addDays(midsummer, 1);
+  const map = new Map([
+    [`${y}-01-01`, 'Nyårsdagen'], [`${y}-01-06`, 'Trettondedag jul'],
+    [fmtDate(addDays(es, -2)), 'Långfredagen'], [fmtDate(addDays(es, 1)), 'Annandag påsk'],
+    [`${y}-05-01`, 'Första maj'], [fmtDate(addDays(es, 39)), 'Kristi himmelsfärd'],
+    [`${y}-06-06`, 'Nationaldagen'], [fmtDate(midsummer), 'Midsommarafton'],
+    [`${y}-12-24`, 'Julafton'], [`${y}-12-25`, 'Juldagen'], [`${y}-12-26`, 'Annandag jul'], [`${y}-12-31`, 'Nyårsafton'],
+  ]);
+  holidayCache.set(y, map);
+  return map;
+}
+const holidayName = (ds) => holidays(Number(ds.slice(0, 4))).get(ds) || null;
+const isWorkday = (ds) => !isWeekend(parseDate(ds)) && !holidayName(ds);
+const scheduleFor = (ds) => (isWorkday(ds) ? SCHEDULE_HOURS : 0);
+const firstEntryDate = () => state.entries.reduce((min, e) => (!min || e.date < min ? e.date : min), null);
+
+/** Status för en dag: reported (allt rapporterat i Kleer), logged (timmar men ej rapporterat),
+    missing (passerad arbetsdag utan timmar), off (helg/helgdag) eller open (idag/framtid). */
+function dayStatus(ds) {
+  const es = state.entries.filter((e) => e.date === ds && Number(e.hours) > 0);
+  if (es.length) return es.every((e) => e.reported_at) ? 'reported' : 'logged';
+  if (!isWorkday(ds)) return 'off';
+  const first = firstEntryDate();
+  return ds < todayStr() && first && ds >= first ? 'missing' : 'open';
+}
+const STATUS_TEXT = { reported: 'Rapporterad i Kleer', logged: 'Registrerad, ej rapporterad', missing: 'Saknar tid', off: 'Ledig dag', open: '' };
+
+const parseHours = (s) => { const n = Number(String(s ?? '').trim().replace(',', '.')); return Number.isFinite(n) ? n : NaN; };
+const fmtNum = (h) => (Math.round(h * 100) / 100).toLocaleString('sv-SE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const rowKey = (cid, pid) => `${cid}|${pid || ''}`;
+const splitKey = (k) => { const [cid, pid] = k.split('|'); return { client_id: cid, project_id: pid || null }; };
+const findEntry = (date, cid, pid) => state.entries.find((e) => e.date === date && e.client_id === cid && (e.project_id || null) === (pid || null));
+const rateForRow = (cid, pid) => rateFor({ client_id: cid, project_id: pid });
+
+// Tillfälliga (tomma) rader per vecka – lever bara i minnet tills timmar registreras
+const extraRows = new Map();   // veckans måndag → Set av rowKey
+
+function weekRows(days) {
+  const keys = new Set();
+  for (const e of state.entries) if (days.includes(e.date)) keys.add(rowKey(e.client_id, e.project_id));
+  for (const k of extraRows.get(days[0]) ?? []) keys.add(k);
+  if (keys.size === 0) { const c = currentClient(); if (c) keys.add(rowKey(c.id, ui.projectId && projectById(ui.projectId)?.client_id === c.id ? ui.projectId : null)); }
+  return [...keys].map(splitKey).filter((r) => clientById(r.client_id))
+    .sort((a, b) => clientById(a.client_id).name.localeCompare(clientById(b.client_id).name, 'sv')
+      || (a.project_id ? projectById(a.project_id)?.name ?? '' : '').localeCompare(b.project_id ? projectById(b.project_id)?.name ?? '' : '', 'sv'));
+}
+
+/** Sparar timmar från grid eller dialog. Tom/0 tar bort posten. Behåller noteringen om ingen ny anges. */
+function commitHours(date, cid, pid, hours, note) {
+  const existing = findEntry(date, cid, pid);
+  if (hours <= 0 && existing?.reported_at && !confirm(`Posten ${longDate(date)} är redan rapporterad i Kleer. Ta bort den här ändå?`)) return false;
+  saveEntry({ date, client_id: cid, project_id: pid, hours, note: note ?? existing?.note ?? '' });
+  return true;
+}
+
 function renderToday(v) {
   const client = currentClient();
   if (!client) { v.innerHTML = `<div class="card"><p class="eyebrow">Kom igång</p><h2>Ingen kund ännu</h2><p class="muted">Lägg till en kund under Inställningar för att börja logga timmar.</p><button class="btn primary" data-go="settings">Gå till Inställningar</button></div>`; return; }
-  ui.clientId = client.id;
-  const projects = projectsFor(client.id);
-  if (ui.projectId && !projects.some((p) => p.id === ui.projectId)) ui.projectId = null;
-  const projectId = ui.projectId || null;
+  v.classList.add('wide');
 
-  const existing = state.entries.find((e) => e.date === ui.date && e.client_id === client.id && (e.project_id || null) === projectId);
-  const hours = existing ? Number(existing.hours) : 8;
-  const d = parseDate(ui.date);
-  const ws = weekStart(d);
-  const weekDays = [...Array(7)].map((_, i) => fmtDate(addDays(ws, i)));
-  const weekEntries = entriesFor((e) => e.client_id === client.id && weekDays.includes(e.date));
-  const monthEntries = entriesFor((e) => e.client_id === client.id && monthKey(e.date) === monthKey(ui.date));
-  const dayEntries = entriesFor((e) => e.date === ui.date && e.client_id === client.id);
-  const projectLabel = (e) => (e.project_id ? projectById(e.project_id)?.name ?? 'Okänt projekt' : 'Inget projekt');
+  const sel = parseDate(ui.date);
+  const ws = weekStart(sel);
+  const days = [...Array(7)].map((_, i) => fmtDate(addDays(ws, i)));
+  const wk = isoWeek(sel);
+  const today = todayStr();
+  const rows = weekRows(days);
+  const weekEntries = entriesFor((e) => days.includes(e.date));
+
+  // Kalender
+  if (!ui.calMonth) ui.calMonth = monthKey(ui.date);
+  const [cy, cm] = ui.calMonth.split('-').map(Number);
+  const first = new Date(cy, cm - 1, 1);
+  let cur = weekStart(first);
+  const calWeeks = [];
+  while (cur.getMonth() === cm - 1 || cur < first) { calWeeks.push(cur); cur = addDays(cur, 7); }
+
+  // Summering
+  const total = sumHours(weekEntries);
+  const billable = sumHours(weekEntries.filter((e) => rateFor(e) > 0));
+  const reportedH = sumHours(weekEntries.filter((e) => e.reported_at));
+  const schedule = days.reduce((s, ds) => s + scheduleFor(ds), 0);
+  const unrepIds = weekEntries.filter((e) => !e.reported_at && Number(e.hours) > 0).map((e) => e.id);
+  const pct = (n) => (schedule ? Math.round((n / schedule) * 100) + ' %' : '–');
+
+  // Grupper per kund
+  const groups = [];
+  for (const r of rows) {
+    let g = groups.find((x) => x.client_id === r.client_id);
+    if (!g) { g = { client_id: r.client_id, rows: [] }; groups.push(g); }
+    g.rows.push(r);
+  }
+  const dayCls = (ds) => `d-${dayStatus(ds)}${ds === today ? ' d-today' : ''}${ds === ui.date ? ' d-sel' : ''}`;
 
   v.innerHTML = `
-  <div class="card stack">
-    <div>
-      <p class="eyebrow">${existing ? 'Ändra' : 'Registrera'}</p>
-      <h2>${longDate(ui.date)}</h2>
-    </div>
-    <div class="${projects.length ? 'grid-2' : ''}">
-      <label class="field">Kund${clientSelectHtml('clientSel', client.id)}</label>
-      ${projects.length ? `<label class="field">Projekt${projectSelectHtml('projectSel', client.id, projectId)}</label>` : ''}
-    </div>
-    <div class="row">
-      <button class="btn sm ghost" id="prevDay" aria-label="Föregående dag">‹</button>
-      <input type="date" id="dateInput" value="${ui.date}" />
-      <button class="btn sm ghost" id="nextDay" aria-label="Nästa dag">›</button>
-      <button class="btn sm" id="todayBtn">Idag</button>
-    </div>
-    <div class="hours-stepper">
-      <button class="btn" id="minus">−</button>
-      <input type="number" id="hoursInput" step="0.5" min="0" max="24" inputmode="decimal" value="${hours}" />
-      <button class="btn" id="plus">+</button>
-    </div>
-    <div class="chips">
-      ${QUICK_HOURS.map((h) => `<button class="chip ${h === hours ? 'active' : ''}" data-h="${h}">${String(h).replace('.', ',')} h</button>`).join('')}
-      <button class="chip" data-h="0">Ledig</button>
-    </div>
-    <label class="field">Notering (valfritt)<input id="noteInput" placeholder="t.ex. workshop, resa" value="${esc(existing?.note ?? '')}" /></label>
-    ${existing ? `<div class="grid-2"><button class="btn primary block" id="saveBtn">Spara</button><button class="btn danger block" id="deleteBtn">Ta bort</button></div>` : '<button class="btn primary block" id="saveBtn">Spara</button>'}
-    ${dayEntries.length ? `<div>
-      <div class="small muted">Registrerat ${longDate(ui.date)} · ${fmtHours(sumHours(dayEntries))}</div>
-      <div class="list">${dayEntries.map((e) => `<div class="list-item ${e === existing ? 'today' : ''}">
-        <div><div class="title small">${esc(projectLabel(e))}</div>${e.note ? `<div class="sub">${esc(e.note)}</div>` : ''}</div>
-        <div class="row"><span class="value">${fmtHours(e.hours)}</span>
-          ${e === existing ? '' : `<button class="btn sm ghost" data-eedit="${e.id}" title="Ändra">Ändra</button>`}
-          <button class="btn sm ghost" data-edel="${e.id}" title="Ta bort" aria-label="Ta bort">✕</button></div>
-      </div>`).join('')}</div>
-    </div>` : ''}
-    ${existing?.reported_at ? `<div class="small muted">Rapporterad i Kleer ${new Date(existing.reported_at).toLocaleDateString('sv-SE')}. Ändringar här påverkar inte Kleer.</div>` : ''}
+  <div class="page-head">
+    <div><p class="eyebrow">Registrera</p><h2>Veckoregistrering</h2></div>
+    <button class="btn primary" id="newEntry">+ Registrera tid</button>
   </div>
 
-  <div class="card">
-    <div class="row between"><div><p class="eyebrow">${esc(client.name)}</p><h2>Vecka ${isoWeek(d).week}</h2></div><span class="muted small right">${fmtHours(sumHours(weekEntries))}<br>${fmtSEK(sumAmount(weekEntries))}</span></div>
-    <div class="list">
-      ${weekDays.map((ds) => {
-        const dd = parseDate(ds); const es = weekEntries.filter((x) => x.date === ds);
-        const total = sumHours(es);
-        return `<div class="list-item ${ds === todayStr() ? 'today' : ''} ${isWeekend(dd) ? 'weekend' : ''}" data-date="${ds}" role="button">
-          <div><div class="title">${longDate(ds)}</div>${es.length === 1 && (es[0].project_id || es[0].note) ? `<div class="sub">${esc([es[0].project_id ? projectById(es[0].project_id)?.name : null, es[0].note].filter(Boolean).join(' – '))}</div>` : ''}</div>
-          <div class="row"><span class="value">${es.length ? fmtHours(total) : '<span class="muted">–</span>'}</span>${es.length ? (es.every((e) => e.reported_at) ? '<span class="badge ok">✓</span>' : '<span class="badge warn">ej rapp.</span>') : ''}</div>
-        </div>
-        ${es.length > 1 ? es.map((e) => `<div class="list-item sub-item"><div class="sub">${esc([e.project_id ? projectById(e.project_id)?.name : 'Inget projekt', e.note].filter(Boolean).join(' – '))}</div><div class="sub mono">${fmtHours(e.hours)}</div></div>`).join('') : ''}`;
-      }).join('')}
+  <div class="split">
+    <div class="card cal">
+      <div class="cal-head">
+        <button class="btn sm ghost round" id="calPrev" aria-label="Föregående månad">‹</button>
+        <strong>${MONTHS[cm - 1]} ${cy}</strong>
+        <button class="btn sm ghost round" id="calNext" aria-label="Nästa månad">›</button>
+      </div>
+      <div class="cal-grid cal-dow"><span>v.</span>${DAYS_GRID.map((d) => `<span>${d}</span>`).join('')}</div>
+      ${calWeeks.map((w) => {
+        const wds = [...Array(7)].map((_, i) => fmtDate(addDays(w, i)));
+        return `<div class="cal-grid cal-week ${wds.includes(ui.date) ? 'selected' : ''}">
+          <button class="cal-wn" data-pick="${wds[0]}" title="Välj vecka ${isoWeek(w).week}">${isoWeek(w).week}</button>
+          ${wds.map((ds) => { const d = parseDate(ds); const st = dayStatus(ds); const hn = holidayName(ds);
+            return `<button class="cal-day s-${st} ${d.getMonth() !== cm - 1 ? 'out' : ''} ${ds === today ? 'today' : ''}" data-pick="${ds}" title="${esc([longDate(ds), hn, STATUS_TEXT[st]].filter(Boolean).join(' · '))}">${d.getDate()}</button>`; }).join('')}
+        </div>`; }).join('')}
+      <div class="legend"><span class="s-reported">Rapporterad</span><span class="s-logged">Ej rapporterad</span><span class="s-missing">Saknar tid</span></div>
+    </div>
+
+    <div class="card summary">
+      <div class="row between"><p class="eyebrow" style="margin:0">Sammanfattning vecka ${wk.week}</p><span class="small muted">${longDate(days[0])} – ${longDate(days[6])}</span></div>
+      <dl class="sum-list">
+        <div><dt>Totalt registrerad tid</dt><dd>${fmtHours(total)}</dd></div>
+        <div class="sub"><dt>varav rapporterad i Kleer</dt><dd>${fmtHours(reportedH)}</dd></div>
+        <div class="sub"><dt>varav ej rapporterad</dt><dd>${fmtHours(total - reportedH)}</dd></div>
+        <div><dt>Enligt schema</dt><dd>${fmtHours(schedule)}</dd></div>
+        <div><dt>Debiterbar tid</dt><dd>${fmtHours(billable)}</dd></div>
+        <div><dt>Debiteringsgrad</dt><dd>${pct(billable)}</dd></div>
+        <div class="big"><dt>Att fakturera</dt><dd>${fmtSEK(sumAmount(weekEntries))}</dd></div>
+      </dl>
+      ${unrepIds.length ? `<button class="btn ok block" id="markWeek">Markera veckan som rapporterad i Kleer</button>`
+        : total ? `<div class="badge ok" style="justify-self:start">Veckan är rapporterad</div>` : ''}
     </div>
   </div>
 
-  <div class="kpis">
-    <div class="kpi"><div class="k">${MONTHS[d.getMonth()]}</div><div class="v">${fmtHours(sumHours(monthEntries))}</div></div>
-    <div class="kpi"><div class="k">Att fakturera</div><div class="v">${fmtSEK(sumAmount(monthEntries))}</div></div>
-    <div class="kpi"><div class="k">Ej rapporterat</div><div class="v">${fmtHours(sumHours(unreported()))}</div></div>
+  <div class="card weekgrid">
+    <div class="wk-toolbar">
+      <div class="row">
+        <button class="btn sm ghost round" id="wkPrev" aria-label="Föregående vecka">‹</button>
+        <strong>Vecka ${wk.week}</strong>
+        <button class="btn sm ghost round" id="wkNext" aria-label="Nästa vecka">›</button>
+        ${days.includes(today) ? '' : '<button class="btn sm" id="wkToday">Idag</button>'}
+      </div>
+      <div class="row">
+        <button class="btn sm" id="addRow">+ Ny rad</button>
+        <button class="btn sm ghost" id="copyRows" title="Lägg till förra veckans kunder och projekt som tomma rader">⧉ Rader från förra veckan</button>
+      </div>
+    </div>
+
+    <div class="wk-row wk-head">
+      <div class="wk-label"></div>
+      ${days.map((ds, i) => { const d = parseDate(ds); const st = dayStatus(ds);
+        return `<button class="wk-day ${dayCls(ds)}" data-pick="${ds}" title="${esc([holidayName(ds), STATUS_TEXT[st]].filter(Boolean).join(' · '))}">
+          <span class="wk-check">${st === 'reported' ? '✓' : st === 'missing' ? '!' : ''}</span>
+          <span>${DAYS_GRID[i]}</span><span class="small">${d.getDate()}/${d.getMonth() + 1}</span></button>`; }).join('')}
+      <div class="wk-total">Summa</div>
+    </div>
+
+    ${groups.map((g) => `
+      <div class="wk-group">${esc(clientById(g.client_id).name)}</div>
+      ${g.rows.map((r) => {
+        const k = rowKey(r.client_id, r.project_id);
+        const rowEntries = weekEntries.filter((e) => e.client_id === r.client_id && (e.project_id || null) === r.project_id);
+        const rate = rateForRow(r.client_id, r.project_id);
+        return `<div class="wk-row">
+          <div class="wk-label"><div class="title">${esc(r.project_id ? projectById(r.project_id)?.name ?? 'Okänt projekt' : 'Utan projekt')}</div>
+            <div class="sub">${rate > 0 ? fmtSEK(rate) + '/h' : 'Ej debiterbar'}</div></div>
+          ${days.map((ds) => { const e = findEntry(ds, r.client_id, r.project_id);
+            return `<div class="wk-cell ${dayCls(ds)} ${e?.reported_at ? 'locked' : ''}">
+              <input data-cell="${k}|${ds}" value="${e ? String(e.hours).replace('.', ',') : ''}" inputmode="decimal" aria-label="${esc(longDate(ds))}" autocomplete="off" />
+              <button class="wk-edit ${e?.note ? 'has-note' : ''}" data-open="${k}|${ds}" title="${esc(e?.note || 'Registrera med kommentar')}" aria-label="Öppna">✎</button>
+            </div>`; }).join('')}
+          <div class="wk-total">${fmtNum(sumHours(rowEntries))}</div>
+        </div>`; }).join('')}`).join('')}
+
+    <div class="wk-row wk-foot strong">
+      <div class="wk-label">Registrerad tid</div>
+      ${days.map((ds) => `<div class="wk-sum ${dayCls(ds)}">${fmtNum(sumHours(weekEntries.filter((e) => e.date === ds)))}</div>`).join('')}
+      <div class="wk-total">${fmtNum(total)}</div>
+    </div>
+    <div class="wk-row wk-foot">
+      <div class="wk-label">Debiterbar tid</div>
+      ${days.map((ds) => `<div class="wk-sum">${fmtNum(sumHours(weekEntries.filter((e) => e.date === ds && rateFor(e) > 0)))}</div>`).join('')}
+      <div class="wk-total">${fmtNum(billable)}</div>
+    </div>
+    <div class="wk-row wk-foot">
+      <div class="wk-label">Enligt schema</div>
+      ${days.map((ds) => `<div class="wk-sum">${fmtNum(scheduleFor(ds))}</div>`).join('')}
+      <div class="wk-total">${fmtNum(schedule)}</div>
+    </div>
   </div>`;
 
-  const hoursInput = $('#hoursInput');
-  const setHours = (h) => { hoursInput.value = Math.max(0, Math.min(24, Math.round(h * 4) / 4)); $$('.chip').forEach((c) => c.classList.toggle('active', Number(c.dataset.h) === Number(hoursInput.value))); };
-  $('#minus').onclick = () => setHours(Number(hoursInput.value) - 0.5);
-  $('#plus').onclick = () => setHours(Number(hoursInput.value) + 0.5);
-  $$('.chip').forEach((c) => (c.onclick = () => setHours(Number(c.dataset.h))));
-  $('#dateInput').onchange = (e) => { if (e.target.value) { ui.date = e.target.value; render(); } };
-  $('#prevDay').onclick = () => { ui.date = fmtDate(addDays(d, -1)); render(); };
-  $('#nextDay').onclick = () => { ui.date = fmtDate(addDays(d, 1)); render(); };
-  $('#todayBtn').onclick = () => { ui.date = todayStr(); render(); };
-  $('#clientSel').onchange = (e) => { ui.clientId = e.target.value; ui.projectId = null; saveUi(); render(); };
-  $('#projectSel') && ($('#projectSel').onchange = (e) => { ui.projectId = e.target.value || null; saveUi(); render(); });
-  $$('[data-date]').forEach((el) => (el.onclick = () => { ui.date = el.dataset.date; render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }));
-  $('#saveBtn').onclick = () => {
-    saveEntry({ date: ui.date, client_id: client.id, project_id: projectId, hours: hoursInput.value, note: $('#noteInput').value.trim() });
-    render();
+  const go = (ds) => { ui.date = ds; ui.calMonth = monthKey(ds); render(); };
+  $$('[data-pick]').forEach((b) => (b.onclick = () => { ui.date = b.dataset.pick; render(); }));
+  $('#calPrev').onclick = () => { ui.calMonth = monthKey(fmtDate(new Date(cy, cm - 2, 1))); render(); };
+  $('#calNext').onclick = () => { ui.calMonth = monthKey(fmtDate(new Date(cy, cm, 1))); render(); };
+  $('#wkPrev').onclick = () => go(fmtDate(addDays(sel, -7)));
+  $('#wkNext').onclick = () => go(fmtDate(addDays(sel, 7)));
+  $('#wkToday') && ($('#wkToday').onclick = () => go(today));
+  $('#newEntry').onclick = () => openEntryModal({ date: ui.date, client_id: client.id, project_id: ui.projectId && projectById(ui.projectId)?.client_id === client.id ? ui.projectId : null });
+  $('#markWeek') && ($('#markWeek').onclick = () => { markReported(unrepIds); render(); });
+  $('#addRow').onclick = () => openRowModal(days[0]);
+  $('#copyRows').onclick = () => {
+    const prev = days.map((ds) => fmtDate(addDays(parseDate(ds), -7)));
+    const keys = [...new Set(state.entries.filter((e) => prev.includes(e.date)).map((e) => rowKey(e.client_id, e.project_id)))];
+    if (!keys.length) return toast('Inga rader förra veckan');
+    const set = extraRows.get(days[0]) ?? new Set(); keys.forEach((k) => set.add(k)); extraRows.set(days[0], set);
+    render(); toast(plural(keys.length, 'rad kopierad', 'rader kopierade'));
   };
-  const confirmDelete = (e) => {
-    if (!confirm(`Ta bort ${fmtHours(e.hours)} på ${projectLabel(e)} – ${longDate(e.date)}?${e.reported_at ? '\n\nPosten är redan rapporterad i Kleer – ta bort den där också.' : ''}`)) return;
-    deleteEntry(e.id); render();
+  $$('[data-cell]').forEach((inp) => {
+    inp.onfocus = () => inp.select();
+    inp.onkeydown = (ev) => { if (ev.key === 'Enter') inp.blur(); if (ev.key === 'Escape') { inp.value = inp.defaultValue; inp.blur(); } };
+    inp.onchange = () => {
+      const [cid, pid, ds] = inp.dataset.cell.split('|');
+      const raw = inp.value.trim(); const h = raw === '' ? 0 : parseHours(raw);
+      if (!Number.isFinite(h) || h < 0 || h > 24) { toast('Ange timmar mellan 0 och 24'); inp.value = inp.defaultValue; return; }
+      if (!commitHours(ds, cid, pid || null, Math.round(h * 4) / 4)) { inp.value = inp.defaultValue; return; }
+      ui.clientId = cid; ui.projectId = pid || null; saveUi();
+      const y = window.scrollY; render(); window.scrollTo(0, y);
+    };
+  });
+  $$('[data-open]').forEach((b) => (b.onclick = () => { const [cid, pid, ds] = b.dataset.open.split('|'); openEntryModal({ date: ds, client_id: cid, project_id: pid || null }); }));
+}
+
+/* --- Dialoger --- */
+function openModal(html, onMount) {
+  closeModal();
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-wrap'; wrap.id = 'modal';
+  wrap.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+  document.body.appendChild(wrap);
+  document.body.classList.add('modal-open');
+  wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) closeModal(); });
+  $$('[data-close]', wrap).forEach((b) => (b.onclick = closeModal));
+  onMount?.(wrap);
+}
+function closeModal() { $('#modal')?.remove(); document.body.classList.remove('modal-open'); }
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#modal')) closeModal(); });
+
+const modalHead = (title) => `<div class="modal-head"><h3>${title}</h3><button class="icon-btn" data-close aria-label="Stäng">✕</button></div>`;
+
+function openEntryModal({ date, client_id, project_id }) {
+  let st = { date, client_id, project_id: project_id || null };
+  const body = () => {
+    const e = findEntry(st.date, st.client_id, st.project_id);
+    const ps = projectsFor(st.client_id);
+    if (st.project_id && !ps.some((p) => p.id === st.project_id) && projectById(st.project_id)) ps.push(projectById(st.project_id));
+    const hours = e ? Number(e.hours) : 8;
+    return `${modalHead(e ? 'Ändra tid' : 'Registrera tid')}
+    <div class="modal-body">
+      <div class="modal-meta">
+        <label class="field">Datum<input type="date" id="mDate" value="${st.date}" /></label>
+        <label class="field">Kund<select id="mClient">${state.clients.filter((c) => c.active !== false || c.id === st.client_id).map((c) => `<option value="${c.id}" ${c.id === st.client_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+        <label class="field">Projekt<select id="mProject"><option value="">Utan projekt</option>${ps.map((p) => `<option value="${p.id}" ${p.id === st.project_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+      </div>
+      <div class="form-grid">
+        <span class="lbl">Klockslag</span>
+        <div class="row wrap clock">
+          <input type="time" id="mFrom" aria-label="Från" /> <span>–</span> <input type="time" id="mTo" aria-label="Till" />
+          <span class="small muted">rast</span><input type="number" id="mBreak" min="0" step="5" inputmode="numeric" placeholder="0" aria-label="Rast i minuter" /><span class="small muted">min</span>
+        </div>
+        <span></span><div class="small muted" style="margin-top:-.4rem">Valfritt – räknar ut timmarna åt dig (klockslagen sparas inte)</div>
+        <span class="lbl">Arbetade timmar</span>
+        <div class="row"><button class="btn sm ghost" id="mMinus" aria-label="Minska">−</button><input id="mHours" class="hours-input" inputmode="decimal" value="${String(hours).replace('.', ',')}" /><span class="muted">h</span><button class="btn sm ghost" id="mPlus" aria-label="Öka">+</button></div>
+        <span></span><div class="chips">${QUICK_HOURS.map((h) => `<button class="chip ${h === hours ? 'active' : ''}" data-h="${h}">${String(h).replace('.', ',')} h</button>`).join('')}</div>
+        <span class="lbl">Debiterbart</span>
+        <div class="small" id="mAmount"></div>
+        <span class="lbl">Kommentar</span>
+        <textarea id="mNote" rows="3" placeholder="t.ex. workshop, resa">${esc(e?.note ?? '')}</textarea>
+      </div>
+      ${e?.reported_at ? `<div class="banner info small" style="margin:0">Rapporterad i Kleer ${new Date(e.reported_at).toLocaleDateString('sv-SE')}. Ändringar här påverkar inte Kleer.</div>` : ''}
+      ${holidayName(st.date) ? `<div class="small muted">${esc(holidayName(st.date))}</div>` : ''}
+    </div>
+    <div class="modal-foot">
+      ${e ? '<button class="btn danger" id="mDelete">Ta bort</button>' : ''}
+      <span class="grow"></span>
+      <button class="btn ghost" data-close>Avbryt</button>
+      <button class="btn primary" id="mSave">Spara & stäng</button>
+    </div>`;
   };
-  $('#deleteBtn') && ($('#deleteBtn').onclick = () => confirmDelete(existing));
-  $$('[data-edel]').forEach((b) => (b.onclick = () => confirmDelete(state.entries.find((x) => x.id === b.dataset.edel))));
-  $$('[data-eedit]').forEach((b) => (b.onclick = () => { ui.projectId = state.entries.find((x) => x.id === b.dataset.eedit)?.project_id || null; saveUi(); render(); }));
+  const mount = (wrap) => {
+    const m = $('.modal', wrap);
+    const rerender = () => { m.innerHTML = body(); $$('[data-close]', m).forEach((b) => (b.onclick = closeModal)); bind(); };
+    const bind = () => {
+      const hi = $('#mHours');
+      const amount = () => { const h = parseHours(hi.value); const r = rateForRow(st.client_id, st.project_id); $('#mAmount').textContent = Number.isFinite(h) ? (r > 0 ? `${fmtSEK(h * r)} (${fmtSEK(r)}/h)` : 'Ej debiterbar (timpris 0)') : ''; };
+      const setH = (h) => { hi.value = String(Math.max(0, Math.min(24, Math.round(h * 4) / 4))).replace('.', ','); $$('.chip', m).forEach((c) => c.classList.toggle('active', Number(c.dataset.h) === parseHours(hi.value))); amount(); };
+      amount();
+      hi.oninput = amount;
+      $('#mMinus').onclick = () => setH((parseHours(hi.value) || 0) - 0.5);
+      $('#mPlus').onclick = () => setH((parseHours(hi.value) || 0) + 0.5);
+      $$('.chip', m).forEach((c) => (c.onclick = () => setH(Number(c.dataset.h))));
+      const clock = () => {
+        const f = $('#mFrom').value, t = $('#mTo').value; if (!f || !t) return;
+        const mins = (s) => { const [h, mi] = s.split(':').map(Number); return h * 60 + mi; };
+        let diff = mins(t) - mins(f); if (diff < 0) diff += 24 * 60;
+        setH((diff - (Number($('#mBreak').value) || 0)) / 60);
+      };
+      ['#mFrom', '#mTo', '#mBreak'].forEach((s) => ($(s).oninput = clock));
+      $('#mDate').onchange = (ev) => { if (ev.target.value) { st.date = ev.target.value; rerender(); } };
+      $('#mClient').onchange = (ev) => { st.client_id = ev.target.value; st.project_id = null; rerender(); };
+      $('#mProject').onchange = (ev) => { st.project_id = ev.target.value || null; rerender(); };
+      $('#mSave').onclick = () => {
+        const h = parseHours(hi.value);
+        if (!Number.isFinite(h) || h < 0 || h > 24) return toast('Ange timmar mellan 0 och 24');
+        if (!commitHours(st.date, st.client_id, st.project_id, Math.round(h * 4) / 4, $('#mNote').value.trim())) return;
+        ui.clientId = st.client_id; ui.projectId = st.project_id; ui.date = st.date; ui.calMonth = monthKey(st.date); saveUi();
+        closeModal(); render();
+      };
+      $('#mDelete') && ($('#mDelete').onclick = () => {
+        const e = findEntry(st.date, st.client_id, st.project_id);
+        if (!confirm(`Ta bort ${fmtHours(e.hours)} – ${longDate(e.date)}?${e.reported_at ? '\n\nPosten är redan rapporterad i Kleer – ta bort den där också.' : ''}`)) return;
+        deleteEntry(e.id); closeModal(); render();
+      });
+      setTimeout(() => hi.focus(), 30);
+    };
+    bind();
+  };
+  openModal(body(), mount);
+}
+
+function openRowModal(weekMonday) {
+  const c0 = currentClient();
+  const html = (cid) => `${modalHead('Ny rad')}
+    <div class="modal-body stack">
+      <label class="field">Kund<select id="rClient">${activeClients().map((c) => `<option value="${c.id}" ${c.id === cid ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+      <label class="field">Projekt<select id="rProject"><option value="">Utan projekt</option>${projectsFor(cid).map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></label>
+      <p class="small muted" style="margin:0">Raden visas tom i veckan tills du fyller i timmar. Nya kunder och projekt lägger du till under Inställningar.</p>
+    </div>
+    <div class="modal-foot"><span class="grow"></span><button class="btn ghost" data-close>Avbryt</button><button class="btn primary" id="rAdd">Lägg till</button></div>`;
+  const bind = (wrap) => {
+    $('#rClient').onchange = (ev) => { $('.modal', wrap).innerHTML = html(ev.target.value); $$('[data-close]', wrap).forEach((b) => (b.onclick = closeModal)); bind(wrap); };
+    $('#rAdd').onclick = () => {
+      const set = extraRows.get(weekMonday) ?? new Set();
+      set.add(rowKey($('#rClient').value, $('#rProject').value || null)); extraRows.set(weekMonday, set);
+      closeModal(); render();
+    };
+  };
+  openModal(html(c0?.id), bind);
 }
 
 /* --- Rapportera (Kleer) --- */
